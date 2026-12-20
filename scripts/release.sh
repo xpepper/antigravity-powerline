@@ -3,9 +3,12 @@
 #
 #   scripts/release.sh [--dry-run] prepare X.Y.Z   bump the version, run the release checks,
 #                                                  push a branch and open the bump PR
-#   scripts/release.sh [--dry-run] tag             after the bump PR is merged: tag main,
+#   scripts/release.sh [--dry-run] [--allow-commits-after-bump] tag
+#                                                  after the bump PR is merged: tag main,
 #                                                  push the tag, watch the release run,
-#                                                  verify crates.io, append generated notes
+#                                                  verify crates.io, append generated notes.
+#                                                  Pass --allow-commits-after-bump to retry
+#                                                  after follow-up commits merge on main.
 #
 # Merging the PR stays manual on purpose: it is the human review point.
 set -euo pipefail
@@ -18,10 +21,12 @@ case "${DRY_RUN:-false}" in
   *) DRY_RUN=false ;;
 esac
 
+ALLOW_COMMITS_AFTER_BUMP=false
 args=()
 for arg in "$@"; do
   case "$arg" in
     --dry-run|-n) DRY_RUN=true ;;
+    --allow-commits-after-bump) ALLOW_COMMITS_AFTER_BUMP=true ;;
     *) args+=("$arg") ;;
   esac
 done
@@ -57,7 +62,38 @@ crate_version() {
   sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1
 }
 
+pinned_dist_version() {
+  sed -n 's/^cargo-dist-version = "\([^"]*\)".*/\1/p' dist-workspace.toml | head -n 1
+}
+
+require_pinned_dist() {
+  local expected dist_output installed semver_re
+  [ -f dist-workspace.toml ] || die "dist-workspace.toml not found"
+  expected="$(pinned_dist_version)"
+  [ -n "$expected" ] || die "cargo-dist-version not found in dist-workspace.toml"
+
+  if ! command -v dist >/dev/null 2>&1; then
+    die "dist $expected is not installed (required by dist-workspace.toml); run 'mise install' or install dist $expected"
+  fi
+
+  if ! dist_output="$(dist --version)"; then
+    die "failed to run 'dist --version' (expected $expected from dist-workspace.toml); run 'mise install' or install dist $expected"
+  fi
+
+  semver_re='([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?)'
+  if [[ "$dist_output" =~ $semver_re ]]; then
+    installed="${BASH_REMATCH[1]}"
+  else
+    die "could not parse dist version from '$dist_output' (expected $expected from dist-workspace.toml)"
+  fi
+
+  if [ "$installed" != "$expected" ]; then
+    die "dist version mismatch: installed $installed, expected $expected (from dist-workspace.toml); run 'mise install' or install dist $expected"
+  fi
+}
+
 prepare() {
+  [ "$ALLOW_COMMITS_AFTER_BUMP" = false ] || die "--allow-commits-after-bump is only valid for tag"
   local version="${1:-}"
   [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "usage: $0 [--dry-run] prepare X.Y.Z"
   require_clean_tree
@@ -76,6 +112,7 @@ prepare() {
       die "tag v$version already exists"
     fi
   fi
+  require_pinned_dist
 
   if [ "$DRY_RUN" = true ]; then
     echo "git pull --ff-only"
@@ -124,9 +161,34 @@ EOF
 Merge, then run \`scripts/release.sh tag\`."
 }
 
+require_bump_commit() {
+  local version="$1"
+  local escaped_version="${version//./\\.}"
+  local pattern="bump version to ${escaped_version}([^0-9A-Za-z.-]|$)"
+  local -a log_args=(--format='%s')
+  local msg hint=""
+  if [ "$ALLOW_COMMITS_AFTER_BUMP" = true ]; then
+    msg="no version bump commit for $version found in history"
+  else
+    log_args=(-1 "${log_args[@]}")
+    msg="HEAD is not the version bump commit for $version"
+    hint="; pass --allow-commits-after-bump to retry after post-bump commits"
+  fi
+  if ! git log "${log_args[@]}" | grep -E -- "$pattern" >/dev/null; then
+    if [ "$DRY_RUN" = true ]; then
+      echo "warning: $msg (dry-run)$hint" >&2
+    else
+      die "$msg$hint"
+    fi
+  fi
+}
+
 tag() {
   require_clean_tree
   require_main_branch
+  if [ "$DRY_RUN" = false ]; then
+    git pull --ff-only
+  fi
   local version tag_name
   version="$(crate_version)"
   tag_name="v$version"
@@ -137,13 +199,7 @@ tag() {
       die "tag $tag_name already exists"
     fi
   fi
-  if ! git log -1 --format='%s' | grep -q "bump version to $version"; then
-    if [ "$DRY_RUN" = true ]; then
-      echo "warning: HEAD is not the version bump commit for $version (dry-run)" >&2
-    else
-      die "HEAD is not the version bump commit for $version"
-    fi
-  fi
+  require_bump_commit "$version"
 
   if [ "$DRY_RUN" = true ]; then
     echo "git pull --ff-only"
@@ -158,7 +214,6 @@ tag() {
     return 0
   fi
 
-  git pull --ff-only
   git tag -a "$tag_name" -m "$tag_name"
   git push origin "$tag_name"
 
@@ -188,5 +243,5 @@ $notes"
 case "${1:-}" in
   prepare) shift; prepare "$@" ;;
   tag) tag ;;
-  *) die "usage: $0 [--dry-run] prepare X.Y.Z | tag" ;;
+  *) die "usage: $0 [--dry-run] prepare X.Y.Z | [--dry-run] [--allow-commits-after-bump] tag" ;;
 esac

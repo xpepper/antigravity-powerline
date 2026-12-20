@@ -26,7 +26,15 @@ scripts/release.sh --dry-run tag   # optional preview
 scripts/release.sh tag             # tag main, watch the run, verify crates.io, append notes
 ```
 
-The script does not choose the version: pick it with the policy below. The manual steps follow, for when the script cannot be used.
+The script does not choose the version: pick it with the policy below. If a release fails and a fix merges onto `main` after the version-bump commit, retry tagging with `--allow-commits-after-bump`:
+
+```bash
+scripts/release.sh --allow-commits-after-bump tag
+```
+
+This relaxes the requirement that `HEAD` itself be the version-bump commit, while still checking that a bump commit for the current `Cargo.toml` version is in `HEAD`'s history.
+
+The manual steps follow, for when the script cannot be used.
 
 ## Choose the version
 
@@ -67,7 +75,9 @@ A version is never reused: the tag is `v` plus the `Cargo.toml` version, and cra
    dist plan
    ```
 
-   `dist plan` needs the dist version that `cargo-dist-version` in `dist-workspace.toml` pins. If you changed `dist-workspace.toml` or upgraded dist, run `dist generate` and commit the regenerated workflow; the release workflow fails when it is out of date.
+   `dist` must be the exact version in `dist-workspace.toml` or it refuses to run. `mise.toml` pins it: run [`mise install`](https://mise.jdx.dev/) once in this repository.
+
+   If you changed `dist-workspace.toml` or upgraded dist, run `dist generate` and commit the regenerated workflow; the release workflow fails when it is out of date. To upgrade dist, change `cargo-dist-version` in `dist-workspace.toml` and `cargo-dist` in `mise.toml` together.
 
 5. Open and merge the version-bump pull request.
 
