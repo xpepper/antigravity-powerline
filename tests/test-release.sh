@@ -7,12 +7,14 @@ release_script="$root/scripts/release.sh"
 
 test_dir="$(mktemp -d)"
 bin_dir="$test_dir/bin"
+no_dist_bin_dir="$test_dir/bin-no-dist"
 work_dir="$test_dir/repo"
-mkdir -p "$bin_dir" "$work_dir"
+mkdir -p "$bin_dir" "$no_dist_bin_dir" "$work_dir"
 
 error_file="$test_dir/error.log"
 output_file="$test_dir/output.log"
 git_log="$test_dir/git.log"
+git_pulled_file="$test_dir/git.pulled"
 gh_log="$test_dir/gh.log"
 cargo_log="$test_dir/cargo.log"
 dist_log="$test_dir/dist.log"
@@ -37,17 +39,48 @@ case "${1:-}" in
     exit 0
     ;;
   pull)
-    exit "${MOCK_GIT_PULL_EXIT:-0}"
+    if [ "${MOCK_GIT_PULL_EXIT:-0}" -ne 0 ]; then
+      exit "${MOCK_GIT_PULL_EXIT}"
+    fi
+    if [ -n "${MOCK_GIT_PULL_VERSION:-}" ]; then
+      cat >Cargo.toml <<CARGO
+[package]
+name = "antigravity-powerline"
+version = "${MOCK_GIT_PULL_VERSION}"
+CARGO
+    fi
+    if [ -n "${MOCK_GIT_PULLED_FILE:-}" ]; then
+      : >"${MOCK_GIT_PULLED_FILE}"
+    fi
+    exit 0
     ;;
   rev-parse)
     if [ "${MOCK_GIT_TAG_EXISTS:-0}" = "1" ]; then
       exit 0
-    else
-      exit 1
     fi
+    if [ -n "${MOCK_GIT_EXISTING_TAG:-}" ]; then
+      for arg in "$@"; do
+        if [ "$arg" = "refs/tags/${MOCK_GIT_EXISTING_TAG}" ]; then
+          exit 0
+        fi
+      done
+    fi
+    exit 1
     ;;
   log)
-    echo "${MOCK_GIT_HEAD_MSG:-chore(release): bump version to 0.8.0}"
+    head_only=0
+    for arg in "$@"; do
+      case "$arg" in
+        -1|-n1) head_only=1 ;;
+      esac
+    done
+    if [ "$head_only" = "0" ] && [ -n "${MOCK_GIT_LOG_HISTORY+x}" ]; then
+      printf '%s\n' "$MOCK_GIT_LOG_HISTORY"
+    elif [ -n "${MOCK_GIT_PULL_HEAD_MSG:-}" ] && [ -n "${MOCK_GIT_PULLED_FILE:-}" ] && [ -f "${MOCK_GIT_PULLED_FILE}" ]; then
+      printf '%s\n' "$MOCK_GIT_PULL_HEAD_MSG"
+    else
+      printf '%s\n' "${MOCK_GIT_HEAD_MSG:-chore(release): bump version to 0.8.0}"
+    fi
     exit 0
     ;;
   checkout|add|commit|push|tag)
@@ -116,7 +149,21 @@ cat >"$bin_dir/dist" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 printf '%s\n' "$*" >>"${MOCK_DIST_LOG}"
-exit "${MOCK_DIST_EXIT:-0}"
+case "${1:-}" in
+  --version)
+    if [ -n "${MOCK_DIST_VERSION_STDERR:-}" ]; then
+      echo "$MOCK_DIST_VERSION_STDERR" >&2
+    fi
+    if [ "${MOCK_DIST_VERSION_EXIT:-0}" -ne 0 ]; then
+      exit "${MOCK_DIST_VERSION_EXIT}"
+    fi
+    echo "${MOCK_DIST_VERSION:-cargo-dist 0.34.0}"
+    exit 0
+    ;;
+  *)
+    exit "${MOCK_DIST_EXIT:-0}"
+    ;;
+esac
 EOF
 chmod +x "$bin_dir/dist"
 
@@ -136,6 +183,11 @@ exit 0
 EOF
 chmod +x "$bin_dir/sleep"
 
+# Directory with all mock binaries except dist, for missing-dist tests
+for tool in git gh cargo curl sleep; do
+  ln -s "$bin_dir/$tool" "$no_dist_bin_dir/$tool"
+done
+
 reset_env() {
   export PATH="$bin_dir:$PATH"
   export MOCK_GIT_LOG="$git_log"
@@ -147,9 +199,15 @@ reset_env() {
   export MOCK_GIT_DIRTY=0
   export MOCK_GIT_BRANCH="main"
   export MOCK_GIT_PULL_EXIT=0
+  export MOCK_GIT_PULL_VERSION=""
+  export MOCK_GIT_PULL_HEAD_MSG=""
+  export MOCK_GIT_PULLED_FILE="$git_pulled_file"
   export MOCK_GIT_TAG_EXISTS=0
+  export MOCK_GIT_EXISTING_TAG=""
   export MOCK_GIT_HEAD_MSG="chore(release): bump version to 0.8.0"
+  unset MOCK_GIT_LOG_HISTORY
   export MOCK_GIT_EXIT=0
+  rm -f "$git_pulled_file"
 
   export MOCK_GH_PR_EXIT=0
   export MOCK_GH_RUN_ID="12345"
@@ -160,6 +218,9 @@ reset_env() {
 
   export MOCK_CARGO_EXIT=0
   export MOCK_DIST_EXIT=0
+  export MOCK_DIST_VERSION="cargo-dist 0.34.0"
+  export MOCK_DIST_VERSION_EXIT=0
+  export MOCK_DIST_VERSION_STDERR=""
   export MOCK_CURL_EXIT=0
 
   : >"$git_log"
@@ -176,6 +237,60 @@ name = "antigravity-powerline"
 version = "0.7.0"
 EOF
   : >"$work_dir/Cargo.lock"
+  cat >"$work_dir/dist-workspace.toml" <<'EOF'
+[dist]
+cargo-dist-version = "0.34.0"
+EOF
+}
+
+assert_no_pull() {
+  if grep -Fq "pull" "$git_log"; then
+    echo "Unexpected pull in git log" >&2
+    exit 1
+  fi
+}
+
+assert_no_prepare_mutations() {
+  grep -Fq 'version = "0.7.0"' "$work_dir/Cargo.toml"
+  assert_no_pull
+  if grep -Fq "checkout" "$git_log"; then echo "Unexpected checkout in git log" >&2; exit 1; fi
+  if grep -Fq "commit" "$git_log"; then echo "Unexpected commit in git log" >&2; exit 1; fi
+  if grep -Fq "push" "$git_log"; then echo "Unexpected push in git log" >&2; exit 1; fi
+  if [ -s "$cargo_log" ]; then echo "Unexpected cargo invocation: $(cat "$cargo_log")" >&2; exit 1; fi
+  if grep -Fq "plan" "$dist_log"; then echo "Unexpected dist plan invocation" >&2; exit 1; fi
+  if [ -s "$gh_log" ]; then echo "Unexpected gh invocation: $(cat "$gh_log")" >&2; exit 1; fi
+}
+
+assert_prepare_fails() {
+  local label="$1"
+  shift
+  if (cd "$work_dir" && "$release_script" "$@" >"$output_file" 2>"$error_file"); then
+    echo "Expected $label to fail" >&2
+    exit 1
+  fi
+  assert_no_prepare_mutations
+}
+
+setup_post_bump_history() {
+  local bump_subject="$1"
+  reset_env
+  export MOCK_GIT_HEAD_MSG="fix(release): follow-up fix after bump"
+  export MOCK_GIT_LOG_HISTORY="${MOCK_GIT_HEAD_MSG}"$'\n'"${bump_subject}"$'\n'"feat: earlier commit"
+}
+
+setup_behind_main() {
+  reset_env
+  export MOCK_GIT_HEAD_MSG="feat: prior commit on main"
+  export MOCK_GIT_EXISTING_TAG="v0.7.0"
+  export MOCK_GIT_PULL_VERSION="0.8.0"
+  export MOCK_GIT_PULL_HEAD_MSG="chore(release): bump version to 0.8.0"
+}
+
+assert_no_tag_created() {
+  if grep -Fq "tag -a" "$git_log"; then
+    echo "Unexpected tag in git log" >&2
+    exit 1
+  fi
 }
 
 # --- Test: Invalid subcommand ---
@@ -185,6 +300,7 @@ if (cd "$work_dir" && "$release_script" unknown_subcmd >"$output_file" 2>"$error
   exit 1
 fi
 grep -Fq "usage: " "$error_file"
+grep -Fq -- "--allow-commits-after-bump" "$error_file"
 
 # --- Test prepare: usage / invalid version ---
 reset_env
@@ -229,6 +345,64 @@ if (cd "$work_dir" && "$release_script" prepare 0.8.0 >"$output_file" 2>"$error_
 fi
 grep -Fq "tag v0.8.0 already exists" "$error_file"
 
+# --- Test prepare: dist version mismatch fails before any mutation (normal and --dry-run) ---
+for mode in "" "--dry-run"; do
+  reset_env
+  export MOCK_DIST_VERSION="cargo-dist 0.35.0"
+  assert_prepare_fails "mismatched dist version (${mode:-normal})" ${mode:+"$mode"} prepare 0.8.0
+  grep -Fq "0.35.0" "$error_file"
+  grep -Fq "0.34.0" "$error_file"
+  grep -Fq "mise install" "$error_file"
+  if [ -n "$mode" ] && [ -s "$output_file" ]; then
+    echo "Expected no dry-run plan output on dist mismatch" >&2
+    exit 1
+  fi
+done
+
+# --- Test prepare: dist X.Y.Z format (without cargo- prefix) and stderr warnings ---
+reset_env
+export MOCK_DIST_VERSION="dist 0.34.0"
+export MOCK_DIST_VERSION_STDERR="warning: shim notice 9.9.9"
+(cd "$work_dir" && "$release_script" --dry-run prepare 0.8.0 >"$output_file" 2>"$error_file")
+grep -Fq "dist plan >/dev/null" "$output_file"
+
+# --- Test prepare: missing dist binary fails cleanly in normal and --dry-run modes ---
+for mode in "" "--dry-run"; do
+  reset_env
+  (PATH="$no_dist_bin_dir:/usr/bin:/bin" assert_prepare_fails "missing dist (${mode:-normal})" ${mode:+"$mode"} prepare 0.8.0)
+  grep -Fq "0.34.0" "$error_file"
+  grep -Fq "mise install" "$error_file"
+done
+
+# --- Test prepare: unparseable or failing dist --version fails before any mutation ---
+reset_env
+export MOCK_DIST_VERSION="dist unknown"
+assert_prepare_fails "unparseable dist --version" prepare 0.8.0
+grep -Fq "0.34.0" "$error_file"
+
+reset_env
+export MOCK_DIST_VERSION_EXIT=1
+assert_prepare_fails "failing dist --version" prepare 0.8.0
+grep -Fq "0.34.0" "$error_file"
+grep -Fq "mise install" "$error_file"
+
+# --- Test prepare: missing dist-workspace.toml or pin fails before any mutation ---
+reset_env
+rm -f "$work_dir/dist-workspace.toml"
+assert_prepare_fails "missing dist-workspace.toml" prepare 0.8.0
+grep -Fq "dist-workspace.toml" "$error_file"
+
+reset_env
+echo '[dist]' >"$work_dir/dist-workspace.toml"
+assert_prepare_fails "missing cargo-dist-version" prepare 0.8.0
+grep -Fq "cargo-dist-version" "$error_file"
+
+# --- Test tag: does not require dist ---
+reset_env
+export MOCK_GIT_HEAD_MSG="chore(release): bump version to 0.7.0"
+(cd "$work_dir" && PATH="$no_dist_bin_dir:/usr/bin:/bin" "$release_script" tag >"$output_file" 2>"$error_file")
+grep -Fq "Released v0.7.0" "$output_file"
+
 # --- Test prepare: happy path ---
 reset_env
 (cd "$work_dir" && "$release_script" prepare 0.8.0 >"$output_file" 2>"$error_file")
@@ -256,6 +430,7 @@ if (cd "$work_dir" && "$release_script" tag >"$output_file" 2>"$error_file"); th
   exit 1
 fi
 grep -Fq "working tree is not clean" "$error_file"
+assert_no_pull
 
 # --- Test tag: wrong branch ---
 reset_env
@@ -265,6 +440,22 @@ if (cd "$work_dir" && "$release_script" tag >"$output_file" 2>"$error_file"); th
   exit 1
 fi
 grep -Fq "run from the main branch" "$error_file"
+assert_no_pull
+
+# --- Test tag: pull failure aborts before validating or tagging ---
+reset_env
+export MOCK_GIT_PULL_EXIT=1
+export MOCK_GIT_HEAD_MSG="feat: prior commit on main"
+if (cd "$work_dir" && "$release_script" tag >"$output_file" 2>"$error_file"); then
+  echo "Expected pull failure in tag to fail" >&2
+  exit 1
+fi
+grep -Fq "pull --ff-only" "$git_log"
+if grep -Fq "HEAD is not the version bump commit" "$error_file"; then
+  echo "Unexpected bump validation after failed pull" >&2
+  exit 1
+fi
+assert_no_tag_created
 
 # --- Test tag: tag already exists ---
 reset_env
@@ -276,13 +467,28 @@ fi
 grep -Fq "tag v0.7.0 already exists" "$error_file"
 
 # --- Test tag: wrong commit message ---
-reset_env
-export MOCK_GIT_HEAD_MSG="feat: unrelated change"
+setup_post_bump_history "chore(release): bump version to 0.7.0"
 if (cd "$work_dir" && "$release_script" tag >"$output_file" 2>"$error_file"); then
   echo "Expected wrong commit message in tag to fail" >&2
   exit 1
 fi
 grep -Fq "HEAD is not the version bump commit for 0.7.0" "$error_file"
+grep -Fq -- "--allow-commits-after-bump" "$error_file"
+
+# --- Test tag: HEAD bump commit check matches exact version ---
+for non_matching_bump in \
+  "chore(release): bump version to 0.7.01" \
+  "chore(release): bump version to 0.7.0-rc.1" \
+  "chore(release): bump version to 0a7.0"; do
+  reset_env
+  export MOCK_GIT_HEAD_MSG="$non_matching_bump"
+  if (cd "$work_dir" && "$release_script" tag >"$output_file" 2>"$error_file"); then
+    echo "Expected '$non_matching_bump' not to satisfy 0.7.0 bump check" >&2
+    exit 1
+  fi
+  grep -Fq "HEAD is not the version bump commit for 0.7.0" "$error_file"
+  assert_no_tag_created
+done
 
 # --- Test tag: workflow run timeout ---
 reset_env
@@ -329,6 +535,16 @@ grep -Fq "api repos/xpepper/antigravity-powerline/releases/generate-notes -f tag
 grep -Fq "release view v0.7.0" "$gh_log"
 grep -Fq "release edit v0.7.0 --notes Existing release body" "$gh_log"
 grep -Fq "Released v0.7.0" "$output_file"
+
+# --- Test tag: pulls main before reading Cargo.toml and checking bump commit ---
+setup_behind_main
+(cd "$work_dir" && "$release_script" tag >"$output_file" 2>"$error_file")
+
+grep -Fq "pull --ff-only" "$git_log"
+grep -Fq "tag -a v0.8.0 -m v0.8.0" "$git_log"
+grep -Fq "push origin v0.8.0" "$git_log"
+grep -Fq "https://crates.io/api/v1/crates/antigravity-powerline/0.8.0" "$curl_log"
+grep -Fq "Released v0.8.0" "$output_file"
 
 # --- Test prepare: --dry-run prints planned commands and leaves state untouched ---
 reset_env
@@ -390,16 +606,90 @@ grep -Fq "https://crates.io/api/v1/crates/antigravity-powerline/0.7.0" "$output_
 grep -Fq "gh api repos/xpepper/antigravity-powerline/releases/generate-notes" "$output_file"
 grep -Fq "gh release view v0.7.0" "$output_file"
 grep -Fq "gh release edit v0.7.0" "$output_file"
+assert_no_pull
 if grep -Fq "tag -a" "$git_log"; then echo "Unexpected tag in git log" >&2; exit 1; fi
 if grep -Fq "push origin" "$git_log"; then echo "Unexpected push in git log" >&2; exit 1; fi
 if grep -Fq "release edit" "$gh_log"; then echo "Unexpected release edit in gh log" >&2; exit 1; fi
 if grep -Fq "antigravity-powerline" "$curl_log"; then echo "Unexpected curl in curl log" >&2; exit 1; fi
+
+# --- Test tag: --dry-run does not pull when local main is behind ---
+setup_behind_main
+(cd "$work_dir" && "$release_script" --dry-run tag >"$output_file" 2>"$error_file")
+assert_no_pull
+grep -Fq 'version = "0.7.0"' "$work_dir/Cargo.toml"
+grep -Fq "warning: tag v0.7.0 already exists (dry-run)" "$error_file"
+grep -Fq "warning: HEAD is not the version bump commit for 0.7.0 (dry-run)" "$error_file"
+grep -Fq "git pull --ff-only" "$output_file"
+grep -Fq "git tag -a v0.7.0 -m v0.7.0" "$output_file"
+assert_no_tag_created
 
 # --- Test tag: --dry-run warns when HEAD is not bump commit without failing ---
 reset_env
 export MOCK_GIT_HEAD_MSG="feat: unrelated"
 (cd "$work_dir" && "$release_script" --dry-run tag >"$output_file" 2>"$error_file")
 grep -Fq "warning: HEAD is not the version bump commit for 0.7.0 (dry-run)" "$error_file"
+grep -Fq -- "--allow-commits-after-bump" "$error_file"
 grep -Fq "git tag -a v0.7.0 -m v0.7.0" "$output_file"
+
+# --- Test tag: --allow-commits-after-bump succeeds when bump commit is in history ---
+setup_post_bump_history "chore(release): bump version to 0.7.0 (#165)"
+(cd "$work_dir" && "$release_script" --allow-commits-after-bump tag >"$output_file" 2>"$error_file")
+grep -Fq "tag -a v0.7.0 -m v0.7.0" "$git_log"
+grep -Fq "push origin v0.7.0" "$git_log"
+grep -Fq "Released v0.7.0" "$output_file"
+if [ -s "$error_file" ]; then
+  echo "Unexpected stderr on --allow-commits-after-bump happy path: $(cat "$error_file")" >&2
+  exit 1
+fi
+
+# --- Test tag: --allow-commits-after-bump accepted after subcommand ---
+setup_post_bump_history "chore(release): bump version to 0.7.0"
+(cd "$work_dir" && "$release_script" tag --allow-commits-after-bump >"$output_file" 2>"$error_file")
+grep -Fq "Released v0.7.0" "$output_file"
+
+# --- Test tag: --allow-commits-after-bump fails when version bump is absent from history ---
+for non_matching_bump in \
+  "chore(release): bump version to 0.6.0" \
+  "chore(release): bump version to 0.7.01" \
+  "chore(release): bump version to 0.7.0-rc.1" \
+  "chore(release): bump version to 0a7.0"; do
+  setup_post_bump_history "$non_matching_bump"
+  if (cd "$work_dir" && "$release_script" --allow-commits-after-bump tag >"$output_file" 2>"$error_file"); then
+    echo "Expected '$non_matching_bump' not to satisfy 0.7.0 bump check" >&2
+    exit 1
+  fi
+  grep -Fq "no version bump commit for 0.7.0 found in history" "$error_file"
+  assert_no_tag_created
+done
+
+# --- Test tag: --allow-commits-after-bump with --dry-run warns when bump is absent from history ---
+setup_post_bump_history "chore(release): bump version to 0.6.0"
+(cd "$work_dir" && "$release_script" --dry-run --allow-commits-after-bump tag >"$output_file" 2>"$error_file")
+grep -Fq "warning: no version bump commit for 0.7.0 found in history (dry-run)" "$error_file"
+grep -Fq "git tag -a v0.7.0 -m v0.7.0" "$output_file"
+assert_no_tag_created
+
+# --- Test tag: --allow-commits-after-bump works with --dry-run / -n in any flag order ---
+for order in \
+  "--dry-run --allow-commits-after-bump tag" \
+  "--allow-commits-after-bump --dry-run tag" \
+  "tag --dry-run --allow-commits-after-bump" \
+  "tag --allow-commits-after-bump --dry-run" \
+  "-n --allow-commits-after-bump tag"; do
+  setup_post_bump_history "chore(release): bump version to 0.7.0"
+  read -r -a cli_args <<<"$order"
+  (cd "$work_dir" && "$release_script" "${cli_args[@]}" >"$output_file" 2>"$error_file")
+  grep -Fq "git tag -a v0.7.0 -m v0.7.0" "$output_file"
+  if [ -s "$error_file" ]; then
+    echo "Unexpected stderr for '$order': $(cat "$error_file")" >&2
+    exit 1
+  fi
+  assert_no_tag_created
+done
+
+# --- Test prepare: rejects --allow-commits-after-bump before any mutation ---
+reset_env
+assert_prepare_fails "--allow-commits-after-bump on prepare" --allow-commits-after-bump prepare 0.8.0
+grep -Fq -- "--allow-commits-after-bump" "$error_file"
 
 echo "All release script tests passed!"

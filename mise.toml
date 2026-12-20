@@ -1,0 +1,5 @@
+# Tools whose exact version the repo depends on. Run `mise install` once.
+[tools]
+# dist refuses to run unless it matches cargo-dist-version in
+# dist-workspace.toml: change the two together.
+cargo-dist = "0.34.0"
