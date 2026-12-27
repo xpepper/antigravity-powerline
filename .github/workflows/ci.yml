@@ -101,6 +101,9 @@ jobs:
       - name: Test release script
         run: bash tests/test-release.sh
 
+      - name: Test tangle check script
+        run: bash tests/test-check-tangles.sh
+
   # The release workflow publishes to crates.io, and a crates.io version
   # cannot be re-uploaded, so catch packaging problems before tagging.
   package:
@@ -136,6 +139,65 @@ jobs:
 
       - name: Build release binary
         run: cargo build --release --verbose
+
+  tangles:
+    name: Tangles
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      TANGLEGUARD_VERSION: 0.36.0
+      TANGLEGUARD_SHA256: 70fb6f9a11261035950430676d975be8ab060e481952c30d7981532873bc8b96
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Cache TangleGuard CLI
+        id: cache-tangleguard
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/tangleguard
+          key: tangleguard-${{ runner.os }}-${{ runner.arch }}-${{ env.TANGLEGUARD_VERSION }}-${{ env.TANGLEGUARD_SHA256 }}
+
+      # Verify on every run so a cache hit is checked against the pinned digest too.
+      - name: Install TangleGuard CLI
+        env:
+          CACHE_HIT: ${{ steps.cache-tangleguard.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          archive="tangleguard-cli_${TANGLEGUARD_VERSION}_x86_64-unknown-linux-gnu.tar.gz"
+          cached="$HOME/.cache/tangleguard/$archive"
+          if [ "$CACHE_HIT" != 'true' ]; then
+            url="https://tangleguard-cli-builds.s3.eu-central-1.amazonaws.com/v${TANGLEGUARD_VERSION}/${archive}"
+            tmp="$(mktemp -d)"
+            trap 'rm -rf "$tmp"' EXIT
+            curl -fsSL "$url" -o "$tmp/$archive"
+            echo "${TANGLEGUARD_SHA256}  ${tmp}/${archive}" | sha256sum -c -
+            mkdir -p "$HOME/.cache/tangleguard"
+            mv "$tmp/$archive" "$cached"
+          else
+            echo "${TANGLEGUARD_SHA256}  ${cached}" | sha256sum -c -
+          fi
+          unpack_dir="$RUNNER_TEMP/tangleguard"
+          mkdir -p "$unpack_dir"
+          tar -xzf "$cached" -C "$unpack_dir"
+          chmod 755 "$unpack_dir/tangleguard"
+
+      # The same script developers run locally, so both agree.
+      - name: Check for circular dependencies
+        run: |
+          report="$RUNNER_TEMP/tangleguard-report.md"
+          status=0
+          TANGLEGUARD="$RUNNER_TEMP/tangleguard/tangleguard" scripts/check-tangles > "$report" || status=$?
+          cat "$report"
+          if [ "$status" -ne 0 ] && [ -s "$report" ]; then
+            cat "$report" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
 
   # Flags changed code that tests run but don't check. Advisory: it is not a
   # required check, so surviving mutants show up in review without blocking.
@@ -193,7 +255,7 @@ jobs:
   ci-ok:
     name: CI ok
     if: always()
-    needs: [changes, fmt, clippy, shellcheck, package, test]
+    needs: [changes, fmt, clippy, shellcheck, package, test, tangles]
     runs-on: ubuntu-latest
     steps:
       - name: Check job results

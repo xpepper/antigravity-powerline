@@ -44,7 +44,9 @@ List the tree for the layout; one file per segment lives in `src/segments/`. Not
 
 Always follow test-first development for behavioural changes.
 
-Run the checks defined in [the CI workflow](.github/workflows/ci.yml), the source of truth for formatting, linting (including compiler warnings), shell scripts, packaging, tests, and release builds.
+Run the checks defined in [the CI workflow](.github/workflows/ci.yml), the source of truth for formatting, linting (including compiler warnings), shell scripts, circular-dependency checks, packaging, tests, and release builds.
+
+When adding a cross-module import or refactoring module boundaries, preflight it with `tangleguard check-import --from <src> --to <dst> --ci` (if `tangleguard` is installed). CI's required `Tangles` job runs [`scripts/check-tangles`](scripts/check-tangles) (`tangleguard validate --ci`) and rejects any circular module dependency.
 
 Also run this local smoke check, which CI does not cover:
 
