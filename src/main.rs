@@ -236,3 +236,25 @@ fn main() {
 
     state::prune_if_due(&state::base_dir(), std::time::SystemTime::now());
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_every_state_file_kind_is_prunable() {
+        let prunable = [
+            cache_trend::snapshot_path("s"),
+            idle::snapshot_path("s"),
+            github::get_cache_file_path(Path::new("repo"), "branch"),
+        ];
+
+        for path in &prunable {
+            let name = path.file_name().unwrap().to_string_lossy();
+            assert!(
+                state::is_prunable_name(&name),
+                "{name} would never be pruned"
+            );
+        }
+    }
+}
