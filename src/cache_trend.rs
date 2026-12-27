@@ -132,7 +132,7 @@ pub fn assess(prev: Option<Snapshot>, step: Step, now: u64, miss_min_tokens: u64
 
 fn hit_rate(cache_read: u64, prompt: u64) -> Option<f64> {
     // Multiplying first keeps whole percentages exact at the tolerance.
-    (prompt > 0).then(|| cache_read as f64 * 100.0 / prompt as f64)
+    (prompt > 0).then_some(cache_read as f64 * 100.0 / prompt as f64)
 }
 
 impl Snapshot {
