@@ -30,3 +30,7 @@ strip = true
 # The profile that 'dist' will build with
 [profile.dist]
 inherits = "release"
+
+# cargo-dist warns on the Homebrew publish job when package.homepage is omitted.
+[lints.cargo]
+redundant_homepage = "allow"
