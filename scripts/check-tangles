@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Checks the crate for circular module dependencies with TangleGuard.
+# CI runs this same script, so local runs and CI agree.
+set -euo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+tangleguard="${TANGLEGUARD:-tangleguard}"
+if ! command -v "$tangleguard" >/dev/null 2>&1; then
+  echo "check-tangles: '$tangleguard' not found; install it from https://tangleguard.com/docs/apps/cli" >&2
+  exit 1
+fi
+
+exec "$tangleguard" validate --ci "$@"

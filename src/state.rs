@@ -12,7 +12,8 @@ use std::time::{Duration, SystemTime};
 
 /// Kinds of per-Session or per-branch files that pruning may delete. Anything
 /// else in the state directory (the `mode` override, the prune marker) is
-/// never touched. `session_file` asserts its kind is listed here.
+/// never touched. `session_file` and `branch_file` assert their kind is listed
+/// here.
 const PRUNABLE_KINDS: [&str; 3] = ["pr", "cache", "idle"];
 
 /// A Session idle longer than this loses its snapshots; resuming it only
@@ -66,23 +67,29 @@ pub fn write_private_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()>
     fs::rename(&tmp_path, path)
 }
 
-/// 16-hex-digit hash of a Session id, so it can name a file without exposing
-/// the id. Stable across Refreshes of one build, not guaranteed across Rust
-/// versions (state files are short-lived caches).
-fn session_hash(session_id: &str) -> String {
-    let mut hasher = DefaultHasher::new();
-    session_id.hash(&mut hasher);
-    format!("{:016x}", hasher.finish())
-}
-
-/// Path of a per-Session state file, e.g. `cache_<hash>.json`. The Session id
-/// is hashed so arbitrary ids can never escape the state directory.
-pub fn session_file(kind: &str, session_id: &str) -> PathBuf {
+/// Path of a `<kind>_<16-hex>.json` state file in `base_dir()`. Hashing `key`
+/// keeps arbitrary ids or branch names from escaping the state directory, and
+/// is stable across Refreshes of one build (not guaranteed across Rust
+/// versions, since state files are short-lived caches).
+fn hashed_file(kind: &str, key: impl Hash) -> PathBuf {
     debug_assert!(
         PRUNABLE_KINDS.contains(&kind),
         "unknown state kind {kind:?}: add it to PRUNABLE_KINDS or it is never pruned"
     );
-    base_dir().join(format!("{kind}_{}.json", session_hash(session_id)))
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    base_dir().join(format!("{kind}_{:016x}.json", hasher.finish()))
+}
+
+/// Path of a per-Session state file, e.g. `cache_<hash>.json`.
+pub fn session_file(kind: &str, session_id: &str) -> PathBuf {
+    hashed_file(kind, session_id)
+}
+
+/// Path of a per-branch state file, e.g. `pr_<hash>.json`, keyed by the
+/// repository root and the branch name.
+pub fn branch_file(kind: &str, repo_dir: &Path, branch: &str) -> PathBuf {
+    hashed_file(kind, (repo_dir.to_string_lossy(), branch))
 }
 
 /// Loads the snapshot at `path` (if readable), lets `assess` derive the next
@@ -108,7 +115,7 @@ where
 /// True only for names this tool generates: `<kind>_<16 lowercase hex>` plus
 /// `.json`, `.lock` or a leftover `.tmp.<pid>`. A bare prefix is not enough,
 /// so unrelated files that happen to share a kind's name are never deleted.
-fn is_prunable_name(name: &str) -> bool {
+pub(crate) fn is_prunable_name(name: &str) -> bool {
     PRUNABLE_KINDS.iter().any(|kind| {
         name.strip_prefix(kind)
             .and_then(|rest| rest.strip_prefix('_'))
@@ -210,10 +217,42 @@ mod tests {
     }
 
     #[test]
+    fn test_branch_file_is_private_and_per_repo_branch_and_kind() {
+        let a = branch_file("pr", Path::new("/repo/a"), "main");
+        assert!(a.starts_with(base_dir()));
+        assert_eq!(a, branch_file("pr", Path::new("/repo/a"), "main"));
+        assert_ne!(a, branch_file("pr", Path::new("/repo/b"), "main"));
+        assert_ne!(a, branch_file("pr", Path::new("/repo/a"), "feat"));
+        assert_ne!(a, branch_file("cache", Path::new("/repo/a"), "main"));
+    }
+
+    #[test]
+    fn test_every_prunable_kind_produces_prunable_session_and_branch_files() {
+        for kind in PRUNABLE_KINDS {
+            for path in [
+                session_file(kind, "s"),
+                branch_file(kind, Path::new("repo"), "branch"),
+            ] {
+                let name = path.file_name().unwrap().to_string_lossy();
+                assert!(is_prunable_name(&name), "{name} would never be pruned");
+                assert_eq!(path.parent(), Some(base_dir().as_path()));
+            }
+        }
+        assert!(!is_prunable_name(PRUNE_MARKER));
+    }
+
+    #[test]
     #[cfg(debug_assertions)]
     #[should_panic(expected = "unknown state kind")]
     fn test_session_file_rejects_a_kind_that_pruning_does_not_know() {
         session_file("brand_new", "sess-a");
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "unknown state kind")]
+    fn test_branch_file_rejects_a_kind_that_pruning_does_not_know() {
+        branch_file("brand_new", Path::new("repo"), "branch");
     }
 
     #[test]
@@ -278,7 +317,7 @@ mod tests {
         let now = SystemTime::now();
         let old = 31 * DAY;
 
-        let generated_pr = crate::github::get_cache_file_path(Path::new("repo"), "branch")
+        let generated_pr = branch_file("pr", Path::new("repo"), "branch")
             .file_name()
             .unwrap()
             .to_string_lossy()

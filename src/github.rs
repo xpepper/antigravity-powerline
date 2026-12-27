@@ -1,8 +1,6 @@
 use crate::config::PrConfig;
 use serde::{Deserialize, Serialize};
-use std::collections::hash_map::DefaultHasher;
 use std::fs::{self, File};
-use std::hash::{Hash, Hasher};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -57,12 +55,7 @@ pub fn is_gh_available() -> bool {
 }
 
 pub fn get_cache_file_path(repo_dir: &Path, branch: &str) -> PathBuf {
-    let mut hasher = DefaultHasher::new();
-    repo_dir.to_string_lossy().hash(&mut hasher);
-    branch.hash(&mut hasher);
-    let hash = hasher.finish();
-
-    crate::state::base_dir().join(format!("pr_{:016x}.json", hash))
+    crate::state::branch_file("pr", repo_dir, branch)
 }
 
 pub fn read_cache_entry(cache_path: &Path) -> Option<PrCacheEntry> {

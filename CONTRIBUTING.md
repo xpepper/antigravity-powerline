@@ -26,7 +26,7 @@ cargo build --release --verbose
 scripts/mutants-diff
 ```
 
-CI also checks shell scripts and enforces the mechanical repository rules (such as portable paths). See [the CI workflow](.github/workflows/ci.yml) for the complete checks and commands.
+CI also checks shell scripts, enforces cycle-free modules (`scripts/check-tangles`), and verifies the mechanical repository rules (such as portable paths). See [the CI workflow](.github/workflows/ci.yml) for the complete checks and commands.
 
 Documentation-only changes do not need Rust checks, but please confirm Markdown renders correctly and that commands and claims match the current implementation.
 
